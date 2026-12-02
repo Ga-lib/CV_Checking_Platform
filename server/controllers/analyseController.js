@@ -1,9 +1,6 @@
-const Groq = require('groq-sdk');
 const { extractTextFromPDF } = require('../utils/pdfExtractor');
-const { parseAIResponse, truncateText } = require('../utils/aiHelper');
-require('dotenv').config();
-
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+const { parseAIResponse, truncateText, clampScore } = require('../utils/aiHelper');
+const ai = require('../services/ai');
 
 const analyseCV = async (req, res) => {
   try {
@@ -73,26 +70,38 @@ ${jobDescription}
 
     userPrompt += `\n\nCV Content:\n${cvText}`;
 
-    const completion = await groq.chat.completions.create({
-      model: 'llama-3.3-70b-versatile',
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt }
-      ],
-      temperature: 0.3,
-      max_tokens: 1500
+    const reply = await ai.complete({
+      model: ai.ANALYSIS_MODEL,
+      system: systemPrompt,
+      user: userPrompt,
+      maxTokens: 1500,
     });
 
-    const analysis = parseAIResponse(completion.choices[0].message.content);
+    const analysis = parseAIResponse(reply);
+    analysis.ats_score = clampScore(analysis.ats_score);
+    if (analysis.job_match_score !== undefined) {
+      analysis.job_match_score = clampScore(analysis.job_match_score);
+    }
 
     res.json({ success: true, analysis });
 
   } catch (error) {
     console.error('Analysis error:', error);
-    const status = error.status || 500;
-    const message = error.message || 'Failed to analyse CV. Please try again.';
+    const [status, message] = errorResponse(error, 'Failed to analyse CV. Please try again.');
     res.status(status).json({ error: message });
   }
 };
 
-module.exports = { analyseCV };
+/**
+ * Picks the status and message the browser sees. Our own errors (502) keep their
+ * message; errors from the AI provider become a generic 502, with the details
+ * only in the server log.
+ */
+function errorResponse(error, fallback) {
+  if (error.status === 429) return [429, 'The AI service is busy right now. Please try again in a minute.'];
+  if (error.status === 502) return [502, error.message];
+  if (error.status) return [502, 'The AI service failed. Please try again later.'];
+  return [500, fallback];
+}
+
+module.exports = { analyseCV, errorResponse };
