@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local env files (the API URL default is built into the code)
+.env
+.env.local

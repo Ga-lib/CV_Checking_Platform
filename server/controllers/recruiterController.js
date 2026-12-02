@@ -1,9 +1,7 @@
-const Groq = require('groq-sdk');
 const { extractTextFromPDF } = require('../utils/pdfExtractor');
-const { parseAIResponse, truncateText } = require('../utils/aiHelper');
-require('dotenv').config();
-
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+const { parseAIResponse, truncateText, clampScore } = require('../utils/aiHelper');
+const ai = require('../services/ai');
+const { errorResponse } = require('./analyseController');
 
 const rankCandidates = async (req, res) => {
     try {
@@ -37,16 +35,10 @@ const rankCandidates = async (req, res) => {
         }
 
         // Rank all candidates with AI
-        const completion = await groq.chat.completions.create({
-            model: 'llama-3.1-8b-instant', // Switched for higher TPM limits (30k+)
-            messages: [
-                {
-                    role: 'system',
-                    content: 'You are an expert recruiter and ATS specialist. Always respond with valid JSON only. No extra text, no markdown, no backticks.'
-                },
-                {
-                    role: 'user',
-                    content: `You are ranking candidates for a job position.
+        const reply = await ai.complete({
+            model: ai.RANKING_MODEL,
+            system: 'You are an expert recruiter and ATS specialist. Always respond with valid JSON only. No extra text, no markdown, no backticks.',
+            user: `You are ranking candidates for a job position.
 
 JOB DESCRIPTION:
 ${jobDescription}
@@ -67,21 +59,33 @@ Rank ALL candidates and return this EXACT JSON format:
   ]
 }
 
-Order results from highest to lowest match_score.`
-                }
-            ],
-            temperature: 0.3,
-            max_tokens: 2500
+Order results from highest to lowest match_score.`,
+            maxTokens: 2500,
         });
 
-        const parsed = parseAIResponse(completion.choices[0].message.content);
+        const parsed = parseAIResponse(reply);
+        if (!Array.isArray(parsed.results)) {
+            return res.status(502).json({ error: 'The AI returned an invalid response. Please try again.' });
+        }
 
-        res.json({ success: true, results: parsed.results });
+        // Don't trust the AI's ordering or score range: clamp scores and sort here.
+        const results = parsed.results
+            .map((r) => ({
+                ...r,
+                match_score: clampScore(r.match_score),
+                matching_skills: Array.isArray(r.matching_skills) ? r.matching_skills : [],
+                missing_skills: Array.isArray(r.missing_skills) ? r.missing_skills : [],
+            }))
+            .sort((a, b) => b.match_score - a.match_score);
+
+        // CVs that could not be read are listed too, so the recruiter knows.
+        const skipped = candidates.filter((c) => c.error).map((c) => c.filename);
+
+        res.json({ success: true, results, skipped });
 
     } catch (error) {
         console.error('Ranking error:', error);
-        const status = error.status || 500;
-        const message = error.message || 'Failed to rank candidates. Please try again.';
+        const [status, message] = errorResponse(error, 'Failed to rank candidates. Please try again.');
         res.status(status).json({ error: message });
     }
 };
